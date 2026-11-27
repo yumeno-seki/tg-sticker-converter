@@ -1,0 +1,28 @@
+# Secrets & local config
+token.txt
+config.json
+*.jks
+*.keystore
+android/local.properties
+
+# Test outputs & large release binaries (upload via GitHub Releases)
+output/
+*.exe
+*.apk
+*.aab
+
+# Python / PyInstaller build artifacts
+__pycache__/
+*.py[cod]
+app/build/
+app/dist/
+app/*.spec
+
+# Android / Gradle build artifacts
+android/.gradle/
+android/build/
+android/app/build/
+android/.idea/
+*.iml
+.DS_Store
+Thumbs.db
