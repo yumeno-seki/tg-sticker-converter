@@ -4,9 +4,12 @@ config.json
 *.jks
 *.keystore
 android/local.properties
+android/keystore.properties
 
 # Test outputs & large release binaries (upload via GitHub Releases)
 output/
+素材/
+B站视频成品/
 *.exe
 *.apk
 *.aab

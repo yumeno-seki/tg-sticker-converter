@@ -32,22 +32,17 @@ class TelegramApi(
         val p = rawProxy.trim()
         if (p.isNotEmpty()) {
             val normalized = if ("://" in p) p else "http://$p"
-            if (normalized.lowercase().startsWith("socks")) {
-                throw IllegalArgumentException(
-                    "手动代理暂不支持 SOCKS（$normalized）。\n" +
-                        "提示：手机开启 Clash / v2rayNG 等 VPN 模式时，直接留空代理地址即可自动走代理；" +
-                        "如需手动填写，请填写 HTTP 端口（如 127.0.0.1:7890）。"
-                )
-            }
+            val isSocks = normalized.lowercase().startsWith("socks")
             val uri = try {
                 URI(normalized)
             } catch (e: Exception) {
-                throw IllegalArgumentException("代理地址格式无效：$p（示例：127.0.0.1:7890）", e)
+                throw IllegalArgumentException("代理地址格式无效：$p（示例：127.0.0.1:7890 或 socks5://127.0.0.1:1080）", e)
             }
             val host = uri.host ?: throw IllegalArgumentException("代理地址缺少主机名：$p")
-            val port = if (uri.port > 0) uri.port else 8080
-            builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(host, port)))
-            proxyDesc = "手动 HTTP 代理 $host:$port"
+            val port = if (uri.port > 0) uri.port else if (isSocks) 1080 else 7890
+            val proxyType = if (isSocks) Proxy.Type.SOCKS else Proxy.Type.HTTP
+            builder.proxy(Proxy(proxyType, InetSocketAddress(host, port)))
+            proxyDesc = if (isSocks) "手动 SOCKS 代理 $host:$port" else "手动 HTTP 代理 $host:$port"
         } else {
             proxyDesc = "系统网络 / 手机 VPN"
         }
@@ -56,17 +51,18 @@ class TelegramApi(
     }
 
     private fun formatNetError(e: Exception): String {
+        val safeMsg = StickerUtils.redactSecrets(e.message.orEmpty())
         return when (e) {
             is SSLException ->
-                "SSL/TLS 连接失败（$proxyDesc），请检查代理节点是否正常或手机系统时间 | 详情: ${e.message}"
+                "SSL/TLS 连接失败（$proxyDesc），请检查代理节点是否正常或手机系统时间 | 详情: $safeMsg"
             is SocketTimeoutException ->
-                "连接 Telegram 超时（$proxyDesc），中国大陆网络请先开启手机代理（VPN）或检查节点是否可用 | 详情: ${e.message}"
+                "连接 Telegram 超时（$proxyDesc），中国大陆网络请先开启手机代理（VPN）或检查节点是否可用 | 详情: $safeMsg"
             is ConnectException ->
-                "网络连接被拒绝（$proxyDesc），请确认代理已启动且端口号正确 | 详情: ${e.message}"
+                "网络连接被拒绝（$proxyDesc），请确认代理已启动且端口号正确 | 详情: $safeMsg"
             is UnknownHostException ->
-                "无法解析 api.telegram.org（$proxyDesc），请检查手机网络或代理连接 | 详情: ${e.message}"
+                "无法解析 api.telegram.org（$proxyDesc），请检查手机网络或代理连接 | 详情: $safeMsg"
             else ->
-                "网络请求失败（$proxyDesc）| 详情: ${e.javaClass.simpleName}: ${e.message}"
+                "网络请求失败（$proxyDesc）| 详情: ${e.javaClass.simpleName}: $safeMsg"
         }
     }
 

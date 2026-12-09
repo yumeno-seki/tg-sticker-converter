@@ -1,4 +1,4 @@
-"""核心转换 / 下载逻辑（与界面无关，便于单独测试）"""
+"""核心转换 / Telegram 下载逻辑（v1.2：FFmpeg 双通道 GIF 调色板 + 微信体积自动压制 + 敏感信息脱敏）"""
 from __future__ import annotations
 
 import http.client
@@ -10,6 +10,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -21,6 +22,14 @@ from PIL import Image
 
 SUPPORTED_EXT = {".webp", ".webm", ".tgs", ".mp4"}
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+
+_TOKEN_REDACT_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]{10,}")
+_SESSDATA_REDACT_RE = re.compile(r"(?i)SESSDATA=[^;\s]+")
+
+
+def redact_secrets(text: str) -> str:
+    s = _TOKEN_REDACT_RE.sub("bot***:***", str(text))
+    return _SESSDATA_REDACT_RE.sub("SESSDATA=***", s)
 
 
 # ----------------------------------------------------------------- ffmpeg
@@ -49,8 +58,19 @@ def unique_path(p: Path) -> Path:
         i += 1
 
 
-def safe_name(s: str) -> str:
-    return re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", s).strip(" .") or "stickers"
+def safe_name(s: str, max_len: int = 80) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", s).strip(" .")
+    return cleaned[:max_len].strip(" .") or "stickers"
+
+
+def format_size(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.0f} KB"
+    if num_bytes < 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
 
 
 def collect_files(paths) -> list[Path]:
@@ -75,15 +95,136 @@ def _flatten_white(im: Image.Image) -> Image.Image:
     return bg.convert("RGB")
 
 
-# ----------------------------------------------------------------- 转换
+# ----------------------------------------------------------------- 转换引擎
 class Options:
-    def __init__(self, size: int = 300, fps: int = 15, white_bg: bool = False):
-        self.size = size          # 动图最大边长，0 = 保持原尺寸
-        self.fps = fps            # 动图帧率，0 = 保持原帧率
-        self.white_bg = white_bg  # True = 白底（无透明）
+    def __init__(
+        self,
+        size: int = 300,
+        fps: int = 15,
+        white_bg: bool = False,
+        max_gif_size_kb: int = 0,
+    ):
+        self.size = size                      # 动图最大边长，0 = 保持原尺寸
+        self.fps = fps                        # 动图帧率，0 = 保持原帧率
+        self.white_bg = white_bg              # True = 白底（无透明）
+        self.max_gif_size_kb = max_gif_size_kb  # 微信动图体积上限（KB），0 = 不限
 
 
-def convert_webp(src: Path, out_dir: Path, opt: Options) -> Path:
+def _encode_frames_with_ffmpeg(
+    frames: list[Image.Image],
+    durations_ms: list[int],
+    dst: Path,
+    white_bg: bool,
+    ffmpeg: str,
+) -> bool:
+    """使用 FFmpeg palettegen + paletteuse 高质量编码透明/白底 GIF（与 Android 端画质一致）"""
+    tmp_dir = Path(tempfile.mkdtemp(prefix="tg_gif_"))
+    try:
+        concat_lines: list[str] = []
+        for idx, (fr, dur) in enumerate(zip(frames, durations_ms)):
+            fname = f"frame_{idx:04d}.png"
+            fr.save(tmp_dir / fname, format="PNG")
+            sec = max(20, int(dur)) / 1000.0
+            concat_lines.append(f"file '{fname}'")
+            concat_lines.append(f"duration {sec:.4f}")
+        concat_lines.append(f"file 'frame_{len(frames) - 1:04d}.png'")
+        concat_file = tmp_dir / "concat.txt"
+        concat_file.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+
+        if white_bg:
+            graph = (
+                "[0:v]format=rgb24,split[a][b];"
+                "[a]palettegen=stats_mode=diff[p];"
+                "[b][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
+            )
+        else:
+            graph = (
+                "[0:v]format=rgba,split[a][b];"
+                "[a]palettegen=reserve_transparent=1:stats_mode=diff[p];"
+                "[b][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle:alpha_threshold=128"
+            )
+
+        cmd = [
+            ffmpeg, "-v", "error", "-y",
+            "-f", "concat", "-safe", "0",
+            "-i", str(concat_file),
+            "-filter_complex", graph,
+            "-loop", "0",
+            str(dst),
+        ]
+        r = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", creationflags=NO_WINDOW,
+        )
+        return r.returncode == 0 and dst.exists() and dst.stat().st_size > 0
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def enforce_gif_size_cap(gif_path: Path, opt: Options, ffmpeg: str | None) -> None:
+    """微信动图体积自动压制：若超过 max_gif_size_kb，渐进降尺寸/帧率/调色板色数直至达标"""
+    if not opt.max_gif_size_kb or opt.max_gif_size_kb <= 0 or not ffmpeg:
+        return
+    max_bytes = opt.max_gif_size_kb * 1024
+    if not gif_path.exists() or gif_path.stat().st_size <= max_bytes:
+        return
+
+    base_size = opt.size if opt.size > 0 else 320
+    base_fps = opt.fps if opt.fps > 0 else 15
+    passes = [
+        (min(base_size, 240), min(base_fps, 12), 128),
+        (min(base_size, 200), min(base_fps, 10), 64),
+        (min(base_size, 160), min(base_fps, 8), 48),
+        (min(base_size, 128), min(base_fps, 6), 32),
+    ]
+
+    best_file: Path | None = None
+    best_size = gif_path.stat().st_size
+    tmp_dir = Path(tempfile.mkdtemp(prefix="tg_gifcap_"))
+    try:
+        for idx, (max_dim, fps, colors) in enumerate(passes):
+            cand = tmp_dir / f"pass_{idx}.gif"
+            sf = (
+                f"fps={fps},scale='min({max_dim},iw)':'min({max_dim},ih)'"
+                ":force_original_aspect_ratio=decrease:flags=lanczos"
+            )
+            if opt.white_bg:
+                graph = (
+                    f"[0:v]{sf},format=rgb24,split[a][b];"
+                    f"[a]palettegen=max_colors={colors}:stats_mode=diff[p];"
+                    "[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle"
+                )
+            else:
+                graph = (
+                    f"[0:v]{sf},format=rgba,split[a][b];"
+                    f"[a]palettegen=max_colors={colors}:reserve_transparent=1:stats_mode=diff[p];"
+                    "[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle:alpha_threshold=128"
+                )
+            cmd = [
+                ffmpeg, "-v", "error", "-y",
+                "-i", str(gif_path),
+                "-filter_complex", graph,
+                "-loop", "0",
+                str(cand),
+            ]
+            r = subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", creationflags=NO_WINDOW,
+            )
+            if r.returncode == 0 and cand.exists() and cand.stat().st_size > 0:
+                sz = cand.stat().st_size
+                if sz < best_size:
+                    best_size = sz
+                    best_file = cand
+                if sz <= max_bytes:
+                    break
+        if best_file is not None:
+            shutil.copy2(best_file, gif_path)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def convert_webp(src: Path, out_dir: Path, opt: Options, ffmpeg: str | None = None) -> Path:
     im = Image.open(src)
     if getattr(im, "is_animated", False) and im.n_frames > 1:
         frames, durs = [], []
@@ -95,8 +236,14 @@ def convert_webp(src: Path, out_dir: Path, opt: Options) -> Path:
             frames.append(_flatten_white(fr) if opt.white_bg else fr)
             durs.append(max(20, im.info.get("duration", 66)))
         dst = unique_path(out_dir / f"{src.stem}.gif")
-        frames[0].save(dst, save_all=True, append_images=frames[1:], duration=durs,
-                       loop=0, disposal=2, optimize=False)
+        if ffmpeg and _encode_frames_with_ffmpeg(frames, durs, dst, opt.white_bg, ffmpeg):
+            enforce_gif_size_cap(dst, opt, ffmpeg)
+            return dst
+        frames[0].save(
+            dst, save_all=True, append_images=frames[1:], duration=durs,
+            loop=0, disposal=2, optimize=False,
+        )
+        enforce_gif_size_cap(dst, opt, ffmpeg)
         return dst
     dst = unique_path(out_dir / f"{src.stem}.png")
     im = im.convert("RGBA")
@@ -110,21 +257,26 @@ def convert_video(src: Path, out_dir: Path, opt: Options, ffmpeg: str) -> Path:
     if opt.fps:
         chain.append(f"fps={opt.fps}")
     if opt.size:
-        chain.append(f"scale='min({opt.size},iw)':'min({opt.size},ih)'"
-                     ":force_original_aspect_ratio=decrease:flags=lanczos")
+        chain.append(
+            f"scale='min({opt.size},iw)':'min({opt.size},ih)'"
+            ":force_original_aspect_ratio=decrease:flags=lanczos"
+        )
     chain.append("format=rgba")
     pre = ",".join(chain)
     if opt.white_bg:
-        graph = (f"[0:v]{pre},split[x][y];[x]drawbox=c=white:t=fill[bg];"
-                 "[bg][y]overlay=format=auto,format=rgb24,split[a][b];"
-                 "[a]palettegen=stats_mode=diff[p];"
-                 "[b][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle")
+        graph = (
+            f"[0:v]{pre},split[x][y];[x]drawbox=c=white:t=fill[bg];"
+            "[bg][y]overlay=format=auto,format=rgb24,split[a][b];"
+            "[a]palettegen=stats_mode=diff[p];"
+            "[b][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
+        )
     else:
-        graph = (f"[0:v]{pre},split[a][b];"
-                 "[a]palettegen=reserve_transparent=1:stats_mode=diff[p];"
-                 "[b][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
-                 ":alpha_threshold=128")
-    # webm 透明通道必须用 libvpx 解码器才能读到
+        graph = (
+            f"[0:v]{pre},split[a][b];"
+            "[a]palettegen=reserve_transparent=1:stats_mode=diff[p];"
+            "[b][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
+            ":alpha_threshold=128"
+        )
     decoders = ["libvpx-vp9", "libvpx", None] if src.suffix.lower() == ".webm" else [None]
     last_err = ""
     for dec in decoders:
@@ -132,18 +284,21 @@ def convert_video(src: Path, out_dir: Path, opt: Options, ffmpeg: str) -> Path:
         if dec:
             cmd += ["-c:v", dec]
         cmd += ["-i", str(src), "-filter_complex", graph, "-loop", "0", str(dst)]
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", creationflags=NO_WINDOW)
+        r = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", creationflags=NO_WINDOW,
+        )
         if r.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+            enforce_gif_size_cap(dst, opt, ffmpeg)
             return dst
-        last_err = (r.stderr or "").strip().splitlines()[-1:] or ["未知错误"]
-        last_err = last_err[0]
+        lines = (r.stderr or "").strip().splitlines()
+        last_err = lines[-1] if lines else "未知错误"
     if dst.exists():
         dst.unlink()
     raise RuntimeError(f"ffmpeg 转换失败: {last_err}")
 
 
-def convert_tgs(src: Path, out_dir: Path, opt: Options) -> Path:
+def convert_tgs(src: Path, out_dir: Path, opt: Options, ffmpeg: str | None = None) -> Path:
     from rlottie_python import LottieAnimation
 
     dst = unique_path(out_dir / f"{src.stem}.gif")
@@ -165,8 +320,14 @@ def convert_tgs(src: Path, out_dir: Path, opt: Options) -> Path:
     if not frames:
         raise RuntimeError("TGS 动画没有可渲染的帧")
     dur = max(20, round(1000 / fps))
-    frames[0].save(dst, save_all=True, append_images=frames[1:], duration=dur,
-                   loop=0, disposal=2, optimize=False)
+    if ffmpeg and _encode_frames_with_ffmpeg(frames, [dur] * len(frames), dst, opt.white_bg, ffmpeg):
+        enforce_gif_size_cap(dst, opt, ffmpeg)
+        return dst
+    frames[0].save(
+        dst, save_all=True, append_images=frames[1:], duration=dur,
+        loop=0, disposal=2, optimize=False,
+    )
+    enforce_gif_size_cap(dst, opt, ffmpeg)
     return dst
 
 
@@ -174,13 +335,13 @@ def convert_file(src: Path, out_dir: Path, opt: Options, ffmpeg: str | None) -> 
     out_dir.mkdir(parents=True, exist_ok=True)
     ext = src.suffix.lower()
     if ext == ".webp":
-        return convert_webp(src, out_dir, opt)
+        return convert_webp(src, out_dir, opt, ffmpeg)
     if ext in (".webm", ".mp4"):
         if not ffmpeg:
             raise RuntimeError("找不到 ffmpeg，无法转换视频贴纸")
         return convert_video(src, out_dir, opt, ffmpeg)
     if ext == ".tgs":
-        return convert_tgs(src, out_dir, opt)
+        return convert_tgs(src, out_dir, opt, ffmpeg)
     raise RuntimeError(f"不支持的格式: {ext}")
 
 
@@ -200,6 +361,11 @@ def parse_pack_name(link: str) -> str | None:
     return None
 
 
+def looks_like_tg_link(text: str) -> bool:
+    low = text.lower()
+    return ("addstickers/" in low) or ("addemoji/" in low) or ("addstickers?set=" in low)
+
+
 def _normalize_proxy(p: str) -> str:
     p = p.strip()
     if p and "://" not in p:
@@ -208,13 +374,6 @@ def _normalize_proxy(p: str) -> str:
 
 
 def get_system_proxies() -> tuple[dict[str, str], str]:
-    """合并 Windows 注册表系统代理与环境变量代理。
-
-    Python 标准库 urllib.request.getproxies() 实现为
-    `getproxies_environment() or getproxies_registry()`，
-    只要系统里设置了 NO_PROXY（即使未设置 HTTP_PROXY/HTTPS_PROXY），
-    就会短路跳过注册表系统代理，导致双击 exe 时直连超时。
-    """
     proxies: dict[str, str] = {}
     source = "直连"
 
@@ -275,7 +434,6 @@ class TelegramClient:
             self.proxies = proxies
             self.proxy_source = source
             self.effective_proxy = proxies.get("https") or proxies.get("http") or ""
-        # 显式传入 dict（即便是 {}），避免 ProxyHandler 内部回退到有 NO_PROXY 缺陷的 getproxies()
         handler = urllib.request.ProxyHandler(self.proxies)
         self.opener = urllib.request.build_opener(handler)
 
@@ -283,7 +441,7 @@ class TelegramClient:
     def _check_proxy_scheme(proxy: str):
         if proxy.lower().startswith("socks"):
             raise RuntimeError(
-                f"当前不支持 SOCKS 代理（{proxy}），请改填代理软件的 HTTP 混合端口"
+                f"当前桌面端 urllib 暂不支持 SOCKS 代理（{proxy}），请改填代理软件的 HTTP 混合端口"
                 "（例如 127.0.0.1:7890 或 127.0.0.1:7990）"
             )
 
@@ -294,30 +452,30 @@ class TelegramClient:
 
     def _format_net_error(self, e: Exception) -> str:
         reason = getattr(e, "reason", e)
-        text = str(e)
-        low = f"{text} {reason}".lower()
+        safe_e = redact_secrets(str(e))
+        low = f"{safe_e} {reason}".lower()
         pdesc = self.proxy_desc()
 
         if isinstance(reason, ssl.SSLError) or isinstance(e, ssl.SSLError) or "ssl" in low:
-            return f"SSL/TLS 连接失败（{pdesc}），请检查代理节点是否正常或系统时间是否准确 | 详情: {e}"
+            return f"SSL/TLS 连接失败（{pdesc}），请检查代理节点是否正常或系统时间是否准确 | 详情: {safe_e}"
         if (isinstance(reason, (TimeoutError, socket.timeout))
                 or isinstance(e, (TimeoutError, socket.timeout))
                 or "10060" in low or "timed out" in low):
             if self.effective_proxy:
-                return f"连接 Telegram 超时（{pdesc}），请确认代理节点可用且能访问 api.telegram.org | 详情: {e}"
-            return f"连接 Telegram 超时（{pdesc}），中国大陆网络请开启代理软件或手动填写代理地址 | 详情: {e}"
+                return f"连接 Telegram 超时（{pdesc}），请确认代理节点可用且能访问 api.telegram.org | 详情: {safe_e}"
+            return f"连接 Telegram 超时（{pdesc}），中国大陆网络请开启代理软件或手动填写代理地址 | 详情: {safe_e}"
         if isinstance(reason, ConnectionRefusedError) or "10061" in low or "refused" in low:
-            return f"无法连接到代理服务器（{pdesc}，连接被拒绝），请确认代理软件已启动且端口号正确 | 详情: {e}"
+            return f"无法连接到代理服务器（{pdesc}，连接被拒绝），请确认代理软件已启动且端口号正确 | 详情: {safe_e}"
         if isinstance(reason, socket.gaierror) or "11001" in low or "getaddrinfo" in low:
-            return f"域名解析失败（{pdesc}），请检查网络连接或代理地址是否填写正确 | 详情: {e}"
+            return f"域名解析失败（{pdesc}），请检查网络连接或代理地址是否填写正确 | 详情: {safe_e}"
         if (isinstance(reason, (ConnectionResetError, http.client.RemoteDisconnected))
                 or isinstance(e, (ConnectionResetError, http.client.RemoteDisconnected))
                 or "10054" in low):
-            return f"连接被意外中断（{pdesc}），请检查代理节点是否稳定后重试 | 详情: {e}"
-        return f"网络请求失败（{pdesc}）| 详情: {e}"
+            return f"连接被意外中断（{pdesc}），请检查代理节点是否稳定后重试 | 详情: {safe_e}"
+        return f"网络请求失败（{pdesc}）| 详情: {safe_e}"
 
     def _get(self, url: str, timeout: int = 30):
-        req = urllib.request.Request(url, headers={"User-Agent": "TGStickerConverter/1.1"})
+        req = urllib.request.Request(url, headers={"User-Agent": "TGStickerConverter/1.2"})
         try:
             return self.opener.open(req, timeout=timeout)
         except urllib.error.HTTPError:
@@ -341,7 +499,7 @@ class TelegramClient:
         except json.JSONDecodeError as e:
             raise RuntimeError(f"Telegram 返回数据解析失败（可能被代理拦截）：{e}") from e
         if not data.get("ok"):
-            desc = data.get("description", str(data))
+            desc = redact_secrets(data.get("description", str(data)))
             if "Unauthorized" in desc:
                 desc = f"Bot Token 无效（{desc}），请检查是否复制完整"
             elif "Not Found" in desc and method != "getStickerSet":
@@ -380,16 +538,36 @@ class TelegramClient:
         raise last_err
 
 
-def download_pack(client: TelegramClient, name: str, out_root: Path, opt: Options,
-                  ffmpeg: str | None, log: Callable[[str], None],
-                  progress: Callable[[int, int], None], stop=lambda: False,
-                  keep_raw: bool = False, errors: list[str] | None = None):
+def download_pack(
+    client: TelegramClient,
+    name: str,
+    out_root: Path,
+    opt: Options,
+    ffmpeg: str | None,
+    log: Callable[[str], None],
+    progress: Callable[[int, int], None],
+    stop=lambda: False,
+    keep_raw: bool = False,
+    raw_root: Path | None = None,
+    errors: list[str] | None = None,
+):
     s = client.get_sticker_set(name)
     stickers = s["stickers"]
-    root = out_root / safe_name(s.get("title") or name)
-    raw = root / "_raw"
+    pack_folder = safe_name(s.get("title") or name)
+    root = out_root / pack_folder
+    root.mkdir(parents=True, exist_ok=True)
+    if keep_raw and raw_root is not None:
+        raw = raw_root / pack_folder
+        cleanup_raw = False
+    else:
+        raw = root / "_raw"
+        cleanup_raw = not keep_raw
     raw.mkdir(parents=True, exist_ok=True)
+
     log(f"📦 贴纸包「{s.get('title')}」共 {len(stickers)} 张 → {root}")
+    if keep_raw:
+        log(f"💾 同时保留原始文件 → {raw}")
+
     ok = fail = 0
     for i, st in enumerate(stickers, 1):
         if stop():
@@ -402,14 +580,15 @@ def download_pack(client: TelegramClient, name: str, out_root: Path, opt: Option
                 client.download(st["file_id"], src)
             out = convert_file(src, root, opt, ffmpeg)
             ok += 1
-            log(f"  [{i:03d}] {st.get('emoji', '')} → {out.name}  ({out.stat().st_size / 1024:.0f} KB)")
+            log(f"  [{i:03d}] {st.get('emoji', '')} → {out.name}  ({format_size(out.stat().st_size)})")
         except Exception as e:  # noqa: BLE001
             fail += 1
-            msg = f"[{name} #{i:03d}] {e}"
+            safe_e = redact_secrets(str(e))
+            msg = f"[{name} #{i:03d}] {safe_e}"
             if errors is not None:
                 errors.append(msg)
-            log(f"  [{i:03d}] ❌ {e}")
+            log(f"  [{i:03d}] ❌ {safe_e}")
         progress(i, len(stickers))
-    if not keep_raw:
+    if cleanup_raw:
         shutil.rmtree(raw, ignore_errors=True)
     return root, ok, fail

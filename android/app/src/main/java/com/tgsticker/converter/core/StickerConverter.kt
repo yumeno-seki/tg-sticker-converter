@@ -67,7 +67,6 @@ object StickerConverter {
             sb.append("file '").append(fname).append("'\n")
             sb.append(String.format(Locale.US, "duration %.4f\n", sec))
         }
-        // FFmpeg concat demuxer 需要再重复一次最后一帧以确保其停留时长生效
         val lastFname = String.format(Locale.US, "frame_%04d.png", durationsMs.lastIndex)
         sb.append("file '").append(lastFname).append("'\n")
         concatFile.writeText(sb.toString(), Charsets.UTF_8)
@@ -102,6 +101,65 @@ object StickerConverter {
         }
     }
 
+    /**
+     * 微信动图体积自动压制（≤ 500 KB / ≤ 1 MB）：
+     * 当启用上限且生成的 GIF 超出目标字节数时，渐进降低帧率/尺寸/调色板色数，
+     * 在保持清晰透明边缘的前提下尽量压到微信可顺利发送和收藏的体积内。
+     */
+    private fun enforceGifSizeCap(gifFile: File, opt: ConvertOptions, workDir: File) {
+        if (opt.maxGifSizeKb <= 0) return
+        val maxBytes = opt.maxGifSizeKb * 1024L
+        if (!gifFile.exists() || gifFile.length() <= maxBytes) return
+
+        val baseMaxSize = if (opt.size > 0) opt.size else 320
+        val baseFps = if (opt.fps > 0) opt.fps else 15
+        val passes = listOf(
+            Triple(min(baseMaxSize, 240), min(baseFps, 12), 128),
+            Triple(min(baseMaxSize, 200), min(baseFps, 10), 64),
+            Triple(min(baseMaxSize, 160), min(baseFps, 8), 48),
+            Triple(min(baseMaxSize, 128), min(baseFps, 6), 32)
+        )
+
+        var bestFile: File? = null
+        var bestSize = gifFile.length()
+        val tmpDir = File(workDir, "gifcap_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            for ((idx, pass) in passes.withIndex()) {
+                val (maxDim, fps, colors) = pass
+                val candidate = File(tmpDir, "pass_$idx.gif")
+                val scaleFilter = "fps=$fps,scale='min($maxDim,iw)':'min($maxDim,ih)':force_original_aspect_ratio=decrease:flags=lanczos"
+                val graph = if (opt.whiteBg) {
+                    "[0:v]$scaleFilter,format=rgb24,split[a][b];" +
+                        "[a]palettegen=max_colors=$colors:stats_mode=diff[p];" +
+                        "[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle"
+                } else {
+                    "[0:v]$scaleFilter,format=rgba,split[a][b];" +
+                        "[a]palettegen=max_colors=$colors:reserve_transparent=1:stats_mode=diff[p];" +
+                        "[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle:alpha_threshold=128"
+                }
+                val args = arrayOf(
+                    "-v", "error", "-y",
+                    "-i", gifFile.absolutePath,
+                    "-filter_complex", graph,
+                    "-loop", "0",
+                    candidate.absolutePath
+                )
+                val session = FFmpegKit.executeWithArguments(args)
+                if (ReturnCode.isSuccess(session.returnCode) && candidate.exists() && candidate.length() > 0L) {
+                    val sz = candidate.length()
+                    if (sz < bestSize) {
+                        bestSize = sz
+                        bestFile = candidate
+                    }
+                    if (sz <= maxBytes) break
+                }
+            }
+            bestFile?.copyTo(gifFile, overwrite = true)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
     fun convertWebp(src: File, outDir: File, opt: ConvertOptions, workDir: File): File {
         val baseName = src.nameWithoutExtension
         val isAnimated = try {
@@ -114,7 +172,6 @@ object StickerConverter {
             val decoder = WebPDecoder(FileLoader(src.absolutePath), null)
             val tmpDir = File(workDir, "webp_${System.nanoTime()}").apply { mkdirs() }
             try {
-                // 访问 bounds 触发 WebPDecoder 初始化并解析帧表
                 decoder.bounds
                 val count = decoder.frameCount
                 if (count > 1) {
@@ -138,6 +195,7 @@ object StickerConverter {
                     }
                     val dst = StickerUtils.uniqueFile(outDir, baseName, ".gif")
                     encodePngFramesToGif(tmpDir, durations, dst, opt.whiteBg)
+                    enforceGifSizeCap(dst, opt, workDir)
                     return dst
                 }
             } finally {
@@ -149,7 +207,6 @@ object StickerConverter {
             }
         }
 
-        // 静态 WebP → 无损 PNG（保持原尺寸）
         val bmp = BitmapFactory.decodeFile(src.absolutePath)
             ?: throw IOException("无法解码图片：${src.name}")
         return try {
@@ -163,7 +220,7 @@ object StickerConverter {
         }
     }
 
-    fun convertVideo(src: File, outDir: File, opt: ConvertOptions): File {
+    fun convertVideo(src: File, outDir: File, opt: ConvertOptions, workDir: File): File {
         val dst = StickerUtils.uniqueFile(outDir, src.nameWithoutExtension, ".gif")
         val chain = mutableListOf<String>()
         if (opt.fps > 0) {
@@ -189,7 +246,6 @@ object StickerConverter {
                 "[b][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle:alpha_threshold=128"
         }
 
-        // .webm 透明通道需优先用 libvpx-vp9 / libvpx 解码器才能读到 Alpha
         val decoders: List<String?> = if (src.extension.lowercase(Locale.US) == "webm") {
             listOf("libvpx-vp9", "libvpx", null)
         } else {
@@ -213,6 +269,7 @@ object StickerConverter {
             )
             val session = FFmpegKit.executeWithArguments(args.toTypedArray())
             if (ReturnCode.isSuccess(session.returnCode) && dst.exists() && dst.length() > 0L) {
+                enforceGifSizeCap(dst, opt, workDir)
                 return dst
             }
             lastErr = session.allLogsAsString?.trim()?.lines()?.lastOrNull()?.take(220)
@@ -287,6 +344,7 @@ object StickerConverter {
             }
             val dst = StickerUtils.uniqueFile(outDir, src.nameWithoutExtension, ".gif")
             encodePngFramesToGif(tmpDir, durations, dst, opt.whiteBg)
+            enforceGifSizeCap(dst, opt, workDir)
             return dst
         } finally {
             bmp.recycle()
@@ -298,7 +356,7 @@ object StickerConverter {
         outDir.mkdirs()
         return when (src.extension.lowercase(Locale.US)) {
             "webp" -> convertWebp(src, outDir, opt, workDir)
-            "webm", "mp4" -> convertVideo(src, outDir, opt)
+            "webm", "mp4" -> convertVideo(src, outDir, opt, workDir)
             "tgs" -> convertTgs(src, outDir, opt, workDir)
             else -> throw IOException("不支持的格式：.${src.extension}")
         }

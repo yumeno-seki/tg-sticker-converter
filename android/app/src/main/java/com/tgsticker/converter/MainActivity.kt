@@ -18,9 +18,11 @@ import coil.Coil
 import coil.ImageLoader
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
+import com.tgsticker.converter.core.BilibiliApi
 import com.tgsticker.converter.ui.MainScreen
 import com.tgsticker.converter.ui.StickerViewModel
 import com.tgsticker.converter.ui.TGStickerTheme
+import okhttp3.OkHttpClient
 
 class MainActivity : ComponentActivity() {
     private val vm: StickerViewModel by viewModels()
@@ -73,7 +75,24 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun configureCoil() {
+        val biliOkHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val host = req.url.host.lowercase()
+                val next = if (host.endsWith("hdslb.com") || host.endsWith("bilibili.com")) {
+                    req.newBuilder()
+                        .header("Referer", BilibiliApi.REFERER)
+                        .header("User-Agent", BilibiliApi.USER_AGENT)
+                        .build()
+                } else {
+                    req
+                }
+                chain.proceed(next)
+            }
+            .build()
+
         val loader = ImageLoader.Builder(this)
+            .okHttpClient(biliOkHttp)
             .components {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     add(ImageDecoderDecoder.Factory())
